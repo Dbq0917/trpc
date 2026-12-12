@@ -354,7 +354,7 @@ test('recipe: max batch size on the server', async () => {
     }),
   ).toBe(true);
 
-  // 11 is too many
+  // 11 is too many for one request, so the client splits it
   const promises2 = Array.from({ length: MAX_BATCH_SIZE + 1 }, () =>
     client.hello.query({ who: 'test' }),
   );
@@ -362,13 +362,11 @@ test('recipe: max batch size on the server', async () => {
 
   expect(
     results2.every((res) => {
-      if (res.status !== 'rejected') {
+      if (res.status !== 'fulfilled') {
         return false;
       }
 
-      const err = res.reason as TRPCClientError<typeof appRouter>;
-      expect(err.data?.code).toBe('BAD_REQUEST');
-      expect(err.message).toBe('Batch call exceeds maximum size');
+      expect(res.value).toBe('hello test');
 
       return true;
     }),

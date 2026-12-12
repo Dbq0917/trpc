@@ -10,8 +10,15 @@ import {
 import type { NonEmptyArray } from '../internals/types';
 import { TRPCClientError } from '../TRPCClientError';
 import type { HTTPBatchLinkOptions } from './HTTPBatchLinkOptions';
+import {
+  isBatchSizeError,
+  operationWeight,
+  splitBatch,
+  utf8ByteLength,
+} from './internals/batchSplit';
 import type { HTTPResult } from './internals/httpUtils';
 import {
+  getBody,
   getUrl,
   jsonHttpRequester,
   resolveHTTPLinkOptions,
@@ -33,6 +40,7 @@ export function httpBatchLink<TRouter extends AnyRouter>(
 > {
   const resolvedOpts = resolveHTTPLinkOptions(opts);
   const maxURLLength = opts.maxURLLength ?? Infinity;
+  const maxBodySize = opts.maxBodySize ?? Infinity;
   const maxItems = opts.maxItems ?? Infinity;
 
   return () => {
@@ -40,16 +48,42 @@ export function httpBatchLink<TRouter extends AnyRouter>(
       type: ProcedureType,
     ): BatchLoader<Operation, HTTPResult> => {
       return {
+        pack: 'first-fit',
         validate(batchOps) {
-          if (maxURLLength === Infinity && maxItems === Infinity) {
+          if (
+            maxURLLength === Infinity &&
+            maxBodySize === Infinity &&
+            maxItems === Infinity
+          ) {
             // escape hatch for quick calcs
             return true;
           }
           if (batchOps.length > maxItems) {
             return false;
           }
+          if (batchOps.length === 1) {
+            // Nothing can be split further. Sending a call that is over the
+            // limit keeps it working instead of rejecting the whole screen.
+            return true;
+          }
           const path = batchOps.map((op) => op.path).join(',');
           const inputs = batchOps.map((op) => op.input);
+
+          if (maxBodySize !== Infinity) {
+            const body = getBody({
+              ...resolvedOpts,
+              type,
+              path,
+              inputs,
+              signal: null,
+            });
+            if (
+              typeof body === 'string' &&
+              utf8ByteLength(body) > maxBodySize
+            ) {
+              return false;
+            }
+          }
 
           const url = getUrl({
             ...resolvedOpts,
@@ -62,36 +96,52 @@ export function httpBatchLink<TRouter extends AnyRouter>(
           return url.length <= maxURLLength;
         },
         async fetch(batchOps) {
-          const path = batchOps.map((op) => op.path).join(',');
-          const inputs = batchOps.map((op) => op.input);
-          const signal = allAbortSignals(...batchOps.map((op) => op.signal));
+          const fetchBatch = async (
+            ops: Operation[],
+          ): Promise<HTTPResult[]> => {
+            const path = ops.map((op) => op.path).join(',');
+            const inputs = ops.map((op) => op.input);
+            const signal = allAbortSignals(...ops.map((op) => op.signal));
 
-          const res = await jsonHttpRequester({
-            ...resolvedOpts,
-            path,
-            inputs,
-            type,
-            headers() {
-              if (!opts.headers) {
-                return {};
-              }
-              if (typeof opts.headers === 'function') {
-                return opts.headers({
-                  opList: batchOps as NonEmptyArray<Operation>,
-                });
-              }
-              return opts.headers;
-            },
-            signal,
-          });
-          const resJSON = Array.isArray(res.json)
-            ? res.json
-            : batchOps.map(() => res.json);
-          const result = resJSON.map((item) => ({
-            meta: res.meta,
-            json: item,
-          }));
-          return result;
+            const res = await jsonHttpRequester({
+              ...resolvedOpts,
+              path,
+              inputs,
+              type,
+              headers() {
+                if (!opts.headers) {
+                  return {};
+                }
+                if (typeof opts.headers === 'function') {
+                  return opts.headers({
+                    opList: ops as NonEmptyArray<Operation>,
+                  });
+                }
+                return opts.headers;
+              },
+              signal,
+            });
+
+            const split = splitBatch(ops, operationWeight);
+            if (split && isBatchSizeError({ json: res.json, meta: res.meta })) {
+              const [first, second] = split;
+              const [firstResults, secondResults] = await Promise.all([
+                fetchBatch(first),
+                fetchBatch(second),
+              ]);
+              return [...firstResults, ...secondResults];
+            }
+
+            const resJSON = Array.isArray(res.json)
+              ? res.json
+              : ops.map(() => res.json);
+            return resJSON.map((item) => ({
+              meta: res.meta,
+              json: item,
+            }));
+          };
+
+          return fetchBatch(batchOps);
         },
       };
     };

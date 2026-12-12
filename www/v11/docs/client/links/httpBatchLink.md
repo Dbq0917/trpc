@@ -84,6 +84,11 @@ export interface HTTPBatchLinkOptions extends HTTPLinkOptions {
    */
   maxURLLength?: number;
   /**
+   * Maximum request body size in bytes before operations are split into multiple requests
+   * @default Infinity
+   */
+  maxBodySize?: number;
+  /**
    * Maximum number of operations allowed in a single batch request
    * @default Infinity
    */
@@ -128,6 +133,8 @@ export interface HTTPLinkOptions {
 
 When sending batch requests, sometimes the URL can become too large causing HTTP errors like [`413 Payload Too Large`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/413), [`414 URI Too Long`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/414), and [`404 Not Found`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404). The `maxURLLength` option will limit the number of requests that can be sent together in a batch.
 
+Mutations, and queries sent with `methodOverride: 'POST'`, put their inputs in the request body. Use `maxBodySize` to cap that body in bytes; calls that would make a batch larger go in another request.
+
 ```ts twoslash title="client/index.ts"
 // @filename: server.ts
 import { initTRPC } from '@trpc/server';
@@ -157,7 +164,7 @@ const client = createTRPCClient({
 
 ### 1. Set a maximum batch size on your server:
 
-`maxBatchSize` limits how many operations may be sent in a single batch request. Requests exceeding this limit will be rejected with a `400 Bad Request` error. This can be passed to any tRPC adapter.
+`maxBatchSize` limits how many operations may be sent in a single batch request. Requests exceeding this limit are rejected with a `400 Bad Request` error. The batch links split such a batch and retry it; set `maxItems` below to avoid that first refused request. This can be passed to any tRPC adapter.
 
 ```ts twoslash title="server.ts"
 // @filename: router.ts

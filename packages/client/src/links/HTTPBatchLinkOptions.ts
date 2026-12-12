@@ -18,6 +18,13 @@ export type HTTPBatchLinkOptions<TRoot extends AnyClientTypes> =
      */
     maxURLLength?: number;
     /**
+     * The largest request body a batched request can have, in bytes. Calls
+     * that would make it larger go in another batch. Mutations and calls with
+     * `methodOverride: 'POST'` use a body; queries sent as GET don't.
+     * @default Infinity
+     */
+    maxBodySize?: number;
+    /**
      * Headers for each request: an object, or a function of the batch's
      * operations that returns them.
      * @see https://trpc.io/docs/client/headers

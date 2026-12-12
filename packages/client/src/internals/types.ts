@@ -73,6 +73,11 @@ export type NodeJSReadableStreamEsque = {
  */
 export interface ResponseEsque {
   readonly ok: boolean;
+  /**
+   * The HTTP status, when the fetch implementation provides one. A `Response`
+   * does; a minimal fetch mock may not.
+   */
+  readonly status?: number;
   readonly body?: NodeJSReadableStreamEsque | WebReadableStreamEsque | null;
   /**
    * @remarks

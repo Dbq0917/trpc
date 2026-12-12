@@ -13,6 +13,12 @@ import {
 import type { NonEmptyArray } from '../internals/types';
 import { TRPCClientError } from '../TRPCClientError';
 import type { HTTPBatchLinkOptions } from './HTTPBatchLinkOptions';
+import {
+  isBatchSizeError,
+  operationWeight,
+  splitBatch,
+  utf8ByteLength,
+} from './internals/batchSplit';
 import type { HTTPResult } from './internals/httpUtils';
 import {
   fetchHTTPResponse,
@@ -43,6 +49,8 @@ type BatchStreamOperation = Operation & {
   releaseSignal: () => void;
   /** Aborts the op's signal once its response has nothing left to stream */
   settle: () => void;
+  /** The caller's signal, before the link's own abort controller */
+  callerSignal: Operation['signal'];
 };
 
 /**
@@ -60,6 +68,7 @@ export function httpBatchStreamLink<TRouter extends AnyRouter>(
 > {
   const resolvedOpts = resolveHTTPLinkOptions(opts);
   const maxURLLength = opts.maxURLLength ?? Infinity;
+  const maxBodySize = opts.maxBodySize ?? Infinity;
   const maxItems = opts.maxItems ?? Infinity;
 
   return () => {
@@ -67,16 +76,42 @@ export function httpBatchStreamLink<TRouter extends AnyRouter>(
       type: ProcedureType,
     ): BatchLoader<BatchStreamOperation, HTTPResult> => {
       return {
+        pack: 'first-fit',
         validate(batchOps) {
-          if (maxURLLength === Infinity && maxItems === Infinity) {
+          if (
+            maxURLLength === Infinity &&
+            maxBodySize === Infinity &&
+            maxItems === Infinity
+          ) {
             // escape hatch for quick calcs
             return true;
           }
           if (batchOps.length > maxItems) {
             return false;
           }
+          if (batchOps.length === 1) {
+            // Nothing can be split further. Sending a call that is over the
+            // limit keeps it working instead of rejecting the whole screen.
+            return true;
+          }
           const path = batchOps.map((op) => op.path).join(',');
           const inputs = batchOps.map((op) => op.input);
+
+          if (maxBodySize !== Infinity) {
+            const body = getBody({
+              ...resolvedOpts,
+              type,
+              path,
+              inputs,
+              signal: null,
+            });
+            if (
+              typeof body === 'string' &&
+              utf8ByteLength(body) > maxBodySize
+            ) {
+              return false;
+            }
+          }
 
           const url = getUrl({
             ...resolvedOpts,
@@ -89,114 +124,158 @@ export function httpBatchStreamLink<TRouter extends AnyRouter>(
           return url.length <= maxURLLength;
         },
         async fetch(batchOps) {
-          const path = batchOps.map((op) => op.path).join(',');
-          const inputs = batchOps.map((op) => op.input);
+          const fetchBatch = async (
+            ops: BatchStreamOperation[],
+            useCallerSignals: boolean,
+          ): Promise<Promise<HTTPResult>[]> => {
+            const path = ops.map((op) => op.path).join(',');
+            const inputs = ops.map((op) => op.input);
 
-          const batchSignals = allAbortSignals(
-            ...batchOps.map((op) => op.signal),
-          );
-          const abortController = new AbortController();
-          abortController.signal.addEventListener(
-            'abort',
-            () => {
-              for (const op of batchOps) {
-                op.releaseSignal();
+            const batchSignals = allAbortSignals(
+              ...ops.map((op) =>
+                useCallerSignals ? op.callerSignal : op.signal,
+              ),
+            );
+            const abortController = new AbortController();
+            abortController.signal.addEventListener(
+              'abort',
+              () => {
+                for (const op of ops) {
+                  op.releaseSignal();
+                }
+              },
+              { once: true },
+            );
+
+            const responsePromise = fetchHTTPResponse({
+              ...resolvedOpts,
+              signal: raceAbortSignals(batchSignals, abortController.signal),
+              type,
+              contentTypeHeader: 'application/json',
+              trpcAcceptHeader: 'application/jsonl',
+              trpcAcceptHeaderKey: opts.streamHeader ?? 'trpc-accept',
+              getUrl,
+              getBody,
+              inputs,
+              path,
+              headers() {
+                if (!opts.headers) {
+                  return {};
+                }
+                if (typeof opts.headers === 'function') {
+                  return opts.headers({
+                    opList: ops as NonEmptyArray<BatchStreamOperation>,
+                  });
+                }
+                return opts.headers;
+              },
+            });
+
+            const res = await responsePromise;
+
+            if (!res.ok) {
+              // Server returned a non-2xx response (e.g. batching disabled).
+              // The body is plain JSON, not JSONL, so parse it directly and
+              // propagate the same error to every operation in the batch.
+              const json = (await res.json()) as TRPCResponse;
+              if ('error' in json) {
+                json.error = resolvedOpts.transformer.output.deserialize(
+                  json.error,
+                );
               }
-            },
-            { once: true },
-          );
 
-          const responsePromise = fetchHTTPResponse({
-            ...resolvedOpts,
-            signal: raceAbortSignals(batchSignals, abortController.signal),
-            type,
-            contentTypeHeader: 'application/json',
-            trpcAcceptHeader: 'application/jsonl',
-            trpcAcceptHeaderKey: opts.streamHeader ?? 'trpc-accept',
-            getUrl,
-            getBody,
-            inputs,
-            path,
-            headers() {
-              if (!opts.headers) {
-                return {};
+              const split = splitBatch(ops, operationWeight);
+              if (
+                split &&
+                isBatchSizeError({
+                  json,
+                  meta: {
+                    response: res,
+                  },
+                })
+              ) {
+                const [first, second] = split;
+                const [firstResults, secondResults] = await Promise.all([
+                  fetchBatch(first, true),
+                  fetchBatch(second, true),
+                ]);
+                return [...firstResults, ...secondResults];
               }
-              if (typeof opts.headers === 'function') {
-                return opts.headers({
-                  opList: batchOps as NonEmptyArray<BatchStreamOperation>,
-                });
-              }
-              return opts.headers;
-            },
-          });
 
-          const res = await responsePromise;
-
-          if (!res.ok) {
-            // Server returned a non-2xx response (e.g. batching disabled).
-            // The body is plain JSON, not JSONL, so parse it directly and
-            // propagate the same error to every operation in the batch.
-            const json = (await res.json()) as TRPCResponse;
-            if ('error' in json) {
-              json.error = resolvedOpts.transformer.output.deserialize(
-                json.error,
+              return ops.map((): Promise<HTTPResult> =>
+                Promise.resolve({
+                  json,
+                  meta: {
+                    response: res,
+                  },
+                }),
               );
             }
 
-            return batchOps.map((): Promise<HTTPResult> =>
-              Promise.resolve({
-                json,
-                meta: {
-                  response: res,
-                },
-              }),
-            );
-          }
+            const [head] = await jsonlStreamConsumer<
+              Record<string, Promise<any>>
+            >({
+              // oxlint-disable-next-line typescript/no-non-null-assertion
+              from: res.body!,
+              deserialize: (data) =>
+                resolvedOpts.transformer.output.deserialize(data),
+              onError: () => abortController.abort(),
+              // An op with nothing left to stream must not hold the batch open.
+              onSettled: (settled) => ops[Number(settled.key)]?.settle(),
+              formatError(opts) {
+                const error = opts.error as TRPCErrorShape;
+                return TRPCClientError.from({
+                  error,
+                });
+              },
+              abortController,
+            });
+            const results = Object.keys(ops).map(
+              async (key): Promise<HTTPResult> => {
+                let json: TRPCResponse = await Promise.resolve(head[key]);
 
-          const [head] = await jsonlStreamConsumer<
-            Record<string, Promise<any>>
-          >({
-            // oxlint-disable-next-line typescript/no-non-null-assertion
-            from: res.body!,
-            deserialize: (data) =>
-              resolvedOpts.transformer.output.deserialize(data),
-            onError: () => abortController.abort(),
-            // An op with nothing left to stream must not hold the batch open.
-            onSettled: (settled) => batchOps[Number(settled.key)]?.settle(),
-            formatError(opts) {
-              const error = opts.error as TRPCErrorShape;
-              return TRPCClientError.from({
-                error,
-              });
-            },
-            abortController,
-          });
-          const promises = Object.keys(batchOps).map(
-            async (key): Promise<HTTPResult> => {
-              let json: TRPCResponse = await Promise.resolve(head[key]);
+                if ('result' in json) {
+                  /**
+                   * Not very pretty, but we need to unwrap nested data as promises
+                   * Our stream producer will only resolve top-level async values or async values that are directly nested in another async value
+                   */
+                  const result = await Promise.resolve(json.result);
+                  json = {
+                    result: {
+                      data: await Promise.resolve(result.data),
+                    },
+                  };
+                }
 
-              if ('result' in json) {
-                /**
-                 * Not very pretty, but we need to unwrap nested data as promises
-                 * Our stream producer will only resolve top-level async values or async values that are directly nested in another async value
-                 */
-                const result = await Promise.resolve(json.result);
-                json = {
-                  result: {
-                    data: await Promise.resolve(result.data),
+                return {
+                  json,
+                  meta: {
+                    response: res,
                   },
                 };
-              }
+              },
+            );
+            const split = splitBatch(ops, operationWeight);
+            let splitResults: Promise<Promise<HTTPResult>[]> | null = null;
+            return results.map((result, index) =>
+              result.then(async (value) => {
+                if (!split || !isBatchSizeError(value)) {
+                  return value;
+                }
+                splitResults ??= Promise.all([
+                  fetchBatch(split[0], true),
+                  fetchBatch(split[1], true),
+                ]).then(([firstResults, secondResults]) => [
+                  ...firstResults,
+                  ...secondResults,
+                ]);
+                const allResults = await splitResults;
+                return allResults[index] ?? value;
+              }),
+            );
+          };
 
-              return {
-                json,
-                meta: {
-                  response: res,
-                },
-              };
-            },
-          );
-          return promises;
+          return fetchBatch(batchOps, false);
         },
       };
     };
@@ -224,6 +303,7 @@ export function httpBatchStreamLink<TRouter extends AnyRouter>(
           signal,
           releaseSignal: cleanup,
           settle: () => ac.abort(),
+          callerSignal: op.signal,
         });
 
         let isDone = false;

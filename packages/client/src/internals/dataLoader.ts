@@ -13,6 +13,14 @@ type Batch<TKey, TValue> = {
 export type BatchLoader<TKey, TValue> = {
   validate: (keys: TKey[]) => boolean;
   fetch: (keys: TKey[]) => Promise<TValue[] | Promise<TValue>[]>;
+  /**
+   * How to fill batches. `sequential` keeps calls in order and starts a new
+   * batch at the first call that doesn't fit. `first-fit` places a call in
+   * the first earlier batch that can take it, so one large call doesn't leave
+   * the batches after it underfilled.
+   * @default sequential
+   */
+  pack?: 'sequential' | 'first-fit';
 };
 
 /**
@@ -45,6 +53,21 @@ export function dataLoader<TKey, TValue>(
    * Iterate through the items and split them into groups based on the `batchLoader`'s validate function
    */
   function groupItems(items: BatchItem<TKey, TValue>[]) {
+    return batchLoader.pack === 'first-fit'
+      ? groupItemsFirstFit(items)
+      : groupItemsSequential(items);
+  }
+
+  function resolveAborted(item: BatchItem<TKey, TValue>) {
+    if (item.aborted) {
+      // Item was aborted before it was dispatched
+      item.reject?.(new Error('Aborted'));
+      return true;
+    }
+    return false;
+  }
+
+  function groupItemsSequential(items: BatchItem<TKey, TValue>[]) {
     const groupedItems: BatchItem<TKey, TValue>[][] = [[]];
     let index = 0;
     while (true) {
@@ -55,9 +78,7 @@ export function dataLoader<TKey, TValue>(
       }
       const lastGroup = groupedItems[groupedItems.length - 1]!;
 
-      if (item.aborted) {
-        // Item was aborted before it was dispatched
-        item.reject?.(new Error('Aborted'));
+      if (resolveAborted(item)) {
         index++;
         continue;
       }
@@ -86,6 +107,49 @@ export function dataLoader<TKey, TValue>(
       }
       // Create new group, next iteration will try to add the item to that
       groupedItems.push([]);
+    }
+    return groupedItems;
+  }
+
+  function groupItemsFirstFit(items: BatchItem<TKey, TValue>[]) {
+    const groupedItems: BatchItem<TKey, TValue>[][] = [];
+    for (const item of items) {
+      if (resolveAborted(item)) {
+        continue;
+      }
+
+      let placed = false;
+      let validationError: unknown = null;
+      for (const group of groupedItems) {
+        try {
+          if (batchLoader.validate(group.concat(item).map((it) => it.key))) {
+            group.push(item);
+            placed = true;
+            break;
+          }
+        } catch (cause) {
+          validationError = cause;
+          break;
+        }
+      }
+
+      if (placed) {
+        continue;
+      }
+      if (validationError !== null) {
+        item.reject?.(validationError as Error);
+        continue;
+      }
+
+      try {
+        if (batchLoader.validate([item.key])) {
+          groupedItems.push([item]);
+        } else {
+          item.reject?.(new Error('Input is too big for a single dispatch'));
+        }
+      } catch (cause) {
+        item.reject?.(cause as Error);
+      }
     }
     return groupedItems;
   }
